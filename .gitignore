@@ -1,2 +1,4 @@
+# Virtual environment
+myfpc/
+venv/
 .env
-.myenv
