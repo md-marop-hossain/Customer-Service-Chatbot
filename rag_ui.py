@@ -1,5 +1,5 @@
-# rag_ui.py — Advanced UI with dark/light theme, ingest step progress,
-# editable question, robust backend status, auto-clear input, and optional web search
+# rag_ui.py — Minimal clean UI: dark/light themes, ingest steps, editable question,
+# auto-clear input, and HTML rendering of bot answers (bold labels, no stray **)
 import os
 import time
 import uuid
@@ -10,8 +10,7 @@ import streamlit as st
 
 API_URL = os.getenv("RAG_API_URL", "http://127.0.0.1:8000")
 
-# Generic project name since you upload many PDF types
-st.set_page_config(page_title="Document QA Chatbot (RAG + Web optional)", page_icon="🧠", layout="wide")
+st.set_page_config(page_title="Document QA Chatbot", page_icon="🧠", layout="wide")
 
 # ----------------- Theme -----------------
 if "theme" not in st.session_state:
@@ -36,7 +35,6 @@ def theme_css(mode: str) -> str:
         .hint { font-size:12px; color:var(--muted); margin-top:6px; }
         .step { display:flex; align-items:center; gap:8px; margin:6px 0; }
         .ok { color: var(--accent); }
-        .pending { color: var(--muted); }
         </style>
         """
     else:
@@ -57,7 +55,6 @@ def theme_css(mode: str) -> str:
         .hint { font-size:12px; color:var(--muted); margin-top:6px; }
         .step { display:flex; align-items:center; gap:8px; margin:6px 0; }
         .ok { color: var(--accent); }
-        .pending { color: var(--muted); }
         </style>
         """
 
@@ -68,9 +65,9 @@ st.markdown(
     """
     <div class="header-row">
         <h2 class="title">Document QA Chatbot</h2>
-        <span class="badge">Grounded answers with page & web citations</span>
+        <span class="badge">Grounded answers with page citations</span>
     </div>
-    <p class="subtitle">Upload any PDF, index it, and ask questions. Enable web search if you want the answer to include current, external context.</p>
+    <p class="subtitle">Upload a PDF, index it, then ask questions.</p>
     """,
     unsafe_allow_html=True,
 )
@@ -82,25 +79,13 @@ if "session_id" not in st.session_state:
     st.session_state.session_id = str(uuid.uuid4())
 if "indexed" not in st.session_state:
     st.session_state.indexed = False
-if "collection_id" not in st.session_state:
-    st.session_state.collection_id = "default"
-if "api_key" not in st.session_state:
-    st.session_state.api_key = ""
-if "use_web" not in st.session_state:
-    st.session_state.use_web = False
 
 # ----------------- Helpers -----------------
-def headers_with_key() -> dict:
-    return {"X-API-Key": st.session_state.api_key} if st.session_state.api_key else {}
-
-def safe_get_json(url: str, headers: dict | None = None, timeout: int = 10):
+def safe_get_json(url: str, timeout: int = 10):
     try:
-        resp = requests.get(url, headers=headers or {}, timeout=timeout)
+        resp = requests.get(url, timeout=timeout)
         if resp.ok:
-            try:
-                return True, resp.json(), resp.status_code, resp.text[:200]
-            except ValueError:
-                return False, None, resp.status_code, f"Non-JSON body: {resp.text[:200]}"
+            return True, resp.json(), resp.status_code, resp.text[:200]
         return False, None, resp.status_code, resp.text[:200]
     except requests.exceptions.RequestException as e:
         return False, None, None, str(e)
@@ -108,58 +93,31 @@ def safe_get_json(url: str, headers: dict | None = None, timeout: int = 10):
 # ----------------- Sidebar -----------------
 with st.sidebar:
     st.markdown("### ⚙️ Controls")
-    theme_choice = st.radio(
-        "Theme", ["dark", "light"],
-        index=0 if st.session_state.theme == "dark" else 1,
-        horizontal=True
-    )
+    theme_choice = st.radio("Theme", ["dark", "light"],
+                            index=0 if st.session_state.theme == "dark" else 1,
+                            horizontal=True)
     if theme_choice != st.session_state.theme:
         st.session_state.theme = theme_choice
         st.rerun()
 
-    st.markdown("### 🔐 Security")
-    st.session_state.api_key = st.text_input(
-        "API key (optional)", type="password", value=st.session_state.api_key
-    )
-
-    st.markdown("### 🗂️ Collection")
-    st.session_state.collection_id = st.text_input(
-        "Collection ID", value=st.session_state.collection_id,
-        help="Give each dataset a name (e.g., 'policy-2025', 'handbook', 'contracts')."
-    )
-
-    st.markdown("### 🌐 Retrieval options")
-    st.session_state.use_web = st.checkbox(
-        "Enable web search (augment PDF with external context)", value=st.session_state.use_web
-    )
-
     st.markdown("### 📄 Document Ingestion")
-    uploaded = st.file_uploader(
-        "Upload a PDF", type=["pdf"],
-        help="We will extract text (OCR if needed) and build a vector index."
-    )
+    uploaded = st.file_uploader("Upload a PDF", type=["pdf"])
     lang = st.selectbox("OCR language", ["eng"], index=0)
 
     start_ingest = st.button("Start Ingestion", use_container_width=True, disabled=(uploaded is None))
     if start_ingest and uploaded is not None:
         with st.spinner("Uploading and indexing…"):
             files = {"file": (uploaded.name, uploaded.getvalue(), "application/pdf")}
-            data = {"lang": lang, "collection_id": st.session_state.collection_id}
+            data = {"lang": lang, "collection_id": "default"}
             progress = st.progress(5, text="Uploading file…")
             try:
-                res = requests.post(
-                    f"{API_URL}/ingest",
-                    files=files,
-                    data=data,
-                    headers=headers_with_key(),
-                    timeout=1800,
-                )
+                res = requests.post(f"{API_URL}/ingest", files=files, data=data, timeout=1800)
             except requests.exceptions.RequestException as e:
                 progress.empty()
                 st.error(f"❌ Upload failed: {e}")
             else:
                 progress.progress(20, text="Processing on server…")
-                if res.status_code == 200 and res.headers.get("content-type", "").startswith("application/json"):
+                if res.ok and res.headers.get("content-type", "").startswith("application/json"):
                     payload = res.json()
                     if payload.get("ok"):
                         st.session_state.indexed = True
@@ -194,7 +152,7 @@ with st.sidebar:
 
     st.markdown("---")
     if st.button("🔄 Check Status", use_container_width=True):
-        ok, data, code, detail = safe_get_json(f"{API_URL}/status", headers_with_key())
+        ok, data, code, detail = safe_get_json(f"{API_URL}/status")
         if ok:
             st.success(data)
         else:
@@ -210,20 +168,17 @@ left, right = st.columns([0.68, 0.32], gap="large")
 with left:
     st.markdown("### 💬 Chat")
 
-    # History
+    # History (answers are HTML -> render inside bubble)
     for i, msg in enumerate(st.session_state.messages):
         alignment = "user-message" if msg["role"] == "user" else "bot-message"
         st.markdown(
-            f"""
-            <div class="chat-message {alignment}">
-                {msg['content']}
-                <div class="timestamp">{msg['time']}</div>
-            </div>
-            """,
+            f"""<div class="chat-message {alignment}">
+                    <div>{msg['content']}</div>
+                    <div class="timestamp">{msg['time']}</div>
+                </div>""",
             unsafe_allow_html=True,
         )
 
-        # Edit & resend for user messages
         if msg["role"] == "user":
             with st.expander("✏️ Edit & resend"):
                 edited = st.text_area("Edit your question", value=msg["content"], key=f"edit_{i}")
@@ -235,13 +190,7 @@ with left:
                         try:
                             res = requests.post(
                                 f"{API_URL}/chat",
-                                json={
-                                    "question": edited,
-                                    "session_id": st.session_state.session_id,
-                                    "collection_id": st.session_state.collection_id,
-                                    "use_web": bool(st.session_state.use_web),
-                                },
-                                headers=headers_with_key(),
+                                json={"question": edited, "session_id": st.session_state.session_id, "collection_id": "default"},
                                 timeout=120,
                             )
                         except requests.exceptions.RequestException:
@@ -249,7 +198,7 @@ with left:
                                 {"role": "bot", "content": "❌ Backend unreachable.", "time": datetime.now().strftime("%H:%M")}
                             )
                         else:
-                            if res.ok and res.headers.get("content-type", "").startswith("application/json"):
+                            if res.ok:
                                 data = res.json()
                                 st.session_state.messages.append(
                                     {"role": "bot", "content": data.get("answer", "(no answer)"), "time": datetime.now().strftime("%H:%M")}
@@ -260,30 +209,22 @@ with left:
                                 )
                     st.rerun()
 
-    # Input row — form clears field automatically on submit
+    # Input row — form clears field automatically
     with st.form("chat_form", clear_on_submit=True):
         qcol, bcol = st.columns([0.85, 0.15])
         question = qcol.text_input("Type your message…", key="chat_input", placeholder="Ask a question")
-        submitted = bcol.form_submit_button("Send", use_container_width=True, disabled=not (st.session_state.indexed or st.session_state.use_web))
+        submitted = bcol.form_submit_button("Send", use_container_width=True, disabled=not st.session_state.indexed)
 
-    if not st.session_state.indexed and not st.session_state.use_web:
-        st.markdown("<div class='hint'>⬆️ Upload a PDF or enable web search to chat.</div>", unsafe_allow_html=True)
+    if not st.session_state.indexed:
+        st.markdown("<div class='hint'>⬆️ Upload a PDF to enable chat.</div>", unsafe_allow_html=True)
 
     if submitted and question.strip():
-        st.session_state.messages.append(
-            {"role": "user", "content": question, "time": datetime.now().strftime("%H:%M")}
-        )
+        st.session_state.messages.append({"role": "user", "content": question, "time": datetime.now().strftime("%H:%M")})
         with st.spinner("Bot is typing…"):
             try:
                 res = requests.post(
                     f"{API_URL}/chat",
-                    json={
-                        "question": question,
-                        "session_id": st.session_state.session_id,
-                        "collection_id": st.session_state.collection_id,
-                        "use_web": bool(st.session_state.use_web),
-                    },
-                    headers=headers_with_key(),
+                    json={"question": question, "session_id": st.session_state.session_id, "collection_id": "default"},
                     timeout=120,
                 )
             except requests.exceptions.RequestException:
@@ -291,7 +232,7 @@ with left:
                     {"role": "bot", "content": "❌ Backend unreachable.", "time": datetime.now().strftime("%H:%M")}
                 )
             else:
-                if res.ok and res.headers.get("content-type", "").startswith("application/json"):
+                if res.ok:
                     data = res.json()
                     st.session_state.messages.append(
                         {"role": "bot", "content": data.get("answer", "(no answer)"), "time": datetime.now().strftime("%H:%M")}
@@ -304,12 +245,11 @@ with left:
 
 with right:
     st.markdown("### 📊 Status & Info")
-    ok, data, code, detail = safe_get_json(f"{API_URL}/status", headers_with_key())
+    ok, data, code, detail = safe_get_json(f"{API_URL}/status")
     if ok and isinstance(data, dict):
         st.metric("Any index loaded", data.get("has_index"))
         st.write(data.get("collections", {}))
         st.caption(f"Active: {data.get('active')}")
-        st.caption(f"Web search enabled: {st.session_state.use_web}")
     else:
         st.info(f"Backend status unavailable. {detail}")
 

@@ -19,16 +19,13 @@ from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
 from pydantic import BaseModel
 from openai import OpenAI
 
-# NEW: lightweight, free search
-from duckduckgo_search import DDGS
-
 from settings import settings
 from retriever import HybridRetriever, extract_page
 
-# ---------- Env & Client ----------
 from dotenv import load_dotenv
 load_dotenv()
 
+# --- Optional Tesseract settings ---
 if settings.TESSDATA_PREFIX:
     os.environ["TESSDATA_PREFIX"] = settings.TESSDATA_PREFIX
 if settings.TESSERACT_CMD:
@@ -43,11 +40,11 @@ chunks_map: Dict[str, List[str]] = {}
 retriever_map: Dict[str, HybridRetriever] = {}
 active_collection = "default"
 
-# Track uploaded PDFs & filenames per collection for clickable citations
+# Track uploaded PDFs & filenames per collection
 UPLOAD_DIR = getattr(settings, "UPLOAD_DIR", "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-pdf_path_map: Dict[str, str] = {}          # {collection_id: absolute path}
-pdf_name_map: Dict[str, str] = {}          # {collection_id: original filename}
+pdf_path_map: Dict[str, str] = {}
+pdf_name_map: Dict[str, str] = {}
 
 # ---------- Embeddings ----------
 ENC_EMB = tiktoken.encoding_for_model("text-embedding-3-large")
@@ -153,7 +150,7 @@ def page_chunks(page_no: int, page_text: str, max_tokens: int = 500) -> List[str
         body = " ".join(buf).strip()
         if body:
             chunks.append(f"[Page {page_no}] {body}")
-        buf = []
+        buf.clear()
         cur_tokens = 0
 
     for s in sents:
@@ -194,11 +191,10 @@ def build_faiss_and_store(chunks: List[str], index_dir: str) -> Tuple[faiss.Inde
     if not chunks:
         raise RuntimeError("No chunks to index")
 
-    # Batch embeddings
     BATCH = 128
     embs_all: List[np.ndarray] = []
     for i in range(0, len(chunks), BATCH):
-        batch = chunks[i:i+BATCH]
+        batch = chunks[i:i + BATCH]
         emb = get_embeddings_safe(batch)
         if emb.size == 0:
             raise RuntimeError("Failed to embed batch")
@@ -218,21 +214,16 @@ def build_faiss_and_store(chunks: List[str], index_dir: str) -> Tuple[faiss.Inde
 
 # ---------- Retrieval & QA ----------
 SYSTEM_RULES = (
-    "You are a precise assistant. Prefer the PDF context when available. "
-    "Use ONLY the provided context blocks (PDF and optional web). "
-    "Always answer in this structured format:\n\n"
-    "1) **Summary** — 2 to 3 sentences in plain English.\n"
-    "2) **Key Points** — concise, numbered list of the main facts.\n"
-    "3) **Details / Description** — short paragraphs or bullet notes expanding on the key points.\n"
-    "4) **Citations** — show as footnotes ([1], [2]), which the server will render with page numbers or links.\n\n"
-    "Rules:\n"
-    "- Prefer numbers, dates, and concrete facts.\n"
-    "- Avoid vague words or hedging.\n"
-    "- Keep sentences short and clear.\n"
-    "- English only.\n"
-    "- If the answer is not present in any provided context, reply exactly: Not found in the document."
+    "You are a precise assistant. Use ONLY the provided PDF context. "
+    "Write the answer using exactly these section headings (each on its own line):\n"
+    "Summary\nKey Points\nDetails / Description\nCitations\n\n"
+    "Content rules:\n"
+    "- Summary: 2–3 sentences, plain English.\n"
+    "- Key Points: numbered list (1., 2., 3.) with short lines.\n"
+    "- Details / Description: 1–3 short bullets or one short paragraph.\n"
+    "- Citations: reference page numbers as [1], [2], etc. Do not invent links.\n"
+    "If the answer is not in the context, reply exactly: Not found in the document."
 )
-
 
 
 def _pages_from_chunks(chunks: List[str]) -> List[int]:
@@ -246,90 +237,12 @@ def _pages_from_chunks(chunks: List[str]) -> List[int]:
     return sorted(pages)
 
 
-def _pdf_display_name(cid: str) -> str:
-    return pdf_name_map.get(cid) or "Source PDF"
-
-
-def _pdf_link_for_page(cid: str, page: int) -> str:
-    return f"/download/{cid}#page={page}"
-
-
-# ---------- NEW: Web search helpers ----------
-def web_search_snippets(query: str, max_results: int = 5, region: str = "wt-wt") -> List[Dict[str, str]]:
-    """
-    Use DuckDuckGo Search (free). Returns [{'title','href','body'}, ...].
-    """
-    results: List[Dict[str, str]] = []
-    try:
-        with DDGS() as ddgs:
-            for r in ddgs.text(query, region=region, safesearch="moderate", max_results=max_results):
-                # r has keys: title, href, body
-                if r and r.get("href") and r.get("title"):
-                    results.append({"title": r.get("title", ""), "href": r.get("href", ""), "body": r.get("body", "")})
-    except Exception as e:
-        print("Web search error:", e)
-    return results
-
-
-def build_web_context(snips: List[Dict[str, str]]) -> Tuple[str, List[str]]:
-    """
-    Create a compact text block for the model and collect pretty footnotes.
-    Returns (context_text, web_footnotes_markdown).
-    """
-    if not snips:
-        return "", []
-    lines = []
-    notes = []
-    for i, s in enumerate(snips, start=1):
-        title = s["title"].strip()
-        url = s["href"].strip()
-        body = re.sub(r"\s+", " ", (s.get("body") or "")).strip()
-        # Context line (short)
-        lines.append(f"[WEB {i}] {title} — {body[:300]}")
-        # Footnote (clickable)
-        notes.append(f"[{i}] {title} — {url}")
-    return "\n".join(lines), notes
-
-
-def build_messages(pdf_context: str, query: str, web_context: str = ""):
-    final_context = pdf_context
-    if web_context:
-        final_context = f"{pdf_context}\n\n-----\nExternal Context (web):\n{web_context}"
+def build_messages(context: str, query: str):
     return [
         {"role": "system", "content": SYSTEM_RULES},
-        {"role": "user", "content": f"Context:\n{final_context}"},
-        {"role": "user", "content": f"Question: {query}\nReturn the structured format above."},
+        {"role": "user", "content": f"Context:\n{context}"},
+        {"role": "user", "content": f"Question: {query}\nReturn ONLY the 4 sections above, with content beneath each."},
     ]
-
-
-def format_with_footnotes(structured_text: str, used_chunks: List[str], collection_id: str,
-                          web_notes: Optional[List[str]] = None) -> str:
-    if not structured_text or structured_text.strip().lower().startswith("not found"):
-        return "Not found in the document"
-
-    # PDF footnotes
-    pages = _pages_from_chunks(used_chunks)
-    pdf_section = ""
-    if pages:
-        name = _pdf_display_name(collection_id)
-        pdf_notes = [f"[{i}] {name} — Page {p} — [link]({_pdf_link_for_page(collection_id, p)})"
-                     for i, p in enumerate(pages, start=1)]
-        pdf_section = "**Citations**\n" + "\n".join(pdf_notes)
-
-    # WEB footnotes
-    web_section = ""
-    if web_notes:
-        web_section = "**Web citations**\n" + "\n".join(web_notes)
-
-    # Assemble, keeping your structured body intact
-    blocks = [structured_text, "---"]
-    if pdf_section:
-        blocks.append(pdf_section)
-    if web_section:
-        if pdf_section:
-            blocks.append("")  # spacing between groups
-        blocks.append(web_section)
-    return "\n\n".join(blocks).strip()
 
 
 def search_similar_chunks(query: str, k: int, collection_id: str) -> Tuple[List[str], List[float]]:
@@ -347,24 +260,149 @@ def search_similar_chunks(query: str, k: int, collection_id: str) -> Tuple[List[
     return hits, sims
 
 
-def generate_answer_from_context(query: str, context_chunks: List[str], collection_id: str,
-                                 use_web: bool = False) -> str:
-    # Optional web context
-    web_ctx = ""
-    web_notes: List[str] = []
-    if use_web:
-        snips = web_search_snippets(query, max_results=5)
-        web_ctx, web_notes = build_web_context(snips)
+# --------- Formatting: parse & rebuild sections cleanly ---------
+# Accept headings with/without ** and varying spaces/case.
+HDR_SUM = re.compile(r"^\s*\**\s*summary\s*\**\s*$", re.IGNORECASE | re.MULTILINE)
+HDR_KP = re.compile(r"^\s*\**\s*key\s*points\s*\**\s*$", re.IGNORECASE | re.MULTILINE)
+HDR_DET = re.compile(r"^\s*\**\s*details\s*/\s*description\s*\**\s*$", re.IGNORECASE | re.MULTILINE)
+HDR_CIT = re.compile(r"^\s*\**\s*citations\s*\**\s*$", re.IGNORECASE | re.MULTILINE)
 
-    # If no PDF context but web is enabled, allow web-only answers
-    if not context_chunks and not web_ctx:
+def _section_spans(text: str) -> Dict[str, Tuple[int, int]]:
+    """
+    Find start/end spans for each section. Returns dict of
+    {name: (content_start_idx, content_end_idx)} with names in ['summary','kps','details','cites'].
+    """
+    # Normalize newlines
+    t = "\n" + text.strip() + "\n"
+
+    # Find heading starts
+    marks = []
+    for name, rx in (("summary", HDR_SUM), ("kps", HDR_KP), ("details", HDR_DET), ("cites", HDR_CIT)):
+        m = rx.search(t)
+        if m:
+            # content starts after heading line end
+            content_start = m.end()
+            marks.append((m.start(), name, content_start))
+    if not marks:
+        return {}
+
+    # Sort by heading position and compute end bounds
+    marks.sort(key=lambda x: x[0])
+    spans: Dict[str, Tuple[int, int]] = {}
+    for i, (_, name, start) in enumerate(marks):
+        end = len(t)
+        if i + 1 < len(marks):
+            end = marks[i + 1][0]
+        spans[name] = (start, end)
+
+    # Map back to original text indices (remove our prefixed/suffixed newline)
+    # But we will slice from t and strip later, so we can just return spans on t
+    spans["_text"] = t  # carry t along
+    return spans
+
+def _extract(text: str, spans: Dict[str, Tuple[int, int]], key: str) -> str:
+    t = spans.get("_text", "")
+    if key not in spans:
+        return ""
+    s, e = spans[key]
+    return t[s:e].strip()
+
+def _listify_numbered(raw: str) -> List[str]:
+    """
+    Convert any run-on '1. ... 2. ...' into a clean list: ['1. ...','2. ...',...]
+    Falls back to sentence split if no explicit numbering.
+    """
+    if not raw:
+        return []
+    # Normalize spaces
+    raw = re.sub(r"[ \t]+", " ", raw.strip())
+    # Ensure each 'n.' starts on its own line (without breaking years like 2025.)
+    tmp = re.sub(r"(?<!\n)(?<!\d)(\d{1,2}\.\s+)", r"\n\1", raw)
+    items = []
+    for m in re.finditer(r"^\s*(\d{1,2}\.\s+)(.+?)(?=(?:\n\s*\d{1,2}\.\s+)|\Z)", tmp, flags=re.S | re.M):
+        head, body = m.group(1), m.group(2).strip()
+        # Collapse any accidental mid-sentence newlines
+        body = re.sub(r"\s*\n\s*", " ", body)
+        items.append(f"{head}{body}")
+    if items:
+        return items
+    # Fallback: split into up to 5 short sentences as bullets
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip()]
+    return [f"{i+1}. {s}" for i, s in enumerate(sents[:5])]
+
+def _fallback_details_from_chunks(top_chunks: List[str]) -> str:
+    parts = []
+    for c in top_chunks[:2]:
+        p = extract_page(c)
+        clean = re.sub(r"^\[Page\s+\d+\]\s*", "", c).strip()
+        if clean:
+            parts.append(clean)
+    if not parts:
+        return "Additional context not available."
+    text = " ".join(parts)
+    # keep it short
+    return (text[:450] + "…") if len(text) > 450 else text
+
+def _compose_markdown(summary: str, keypoints: List[str], details: str, pages: List[int]) -> str:
+    out = []
+    out.append(f"**Summary** — {summary.strip()}" if summary else "**Summary** —")
+    out.append("")  # blank line before Key Points
+    out.append("**Key Points**")
+    if keypoints:
+        out.extend(keypoints)
+    else:
+        out.append("1. (no key points extracted)")
+    out.append("")
+    out.append(f"**Details / Description** — {details.strip()}" if details else "**Details / Description** —")
+    out.append("")
+    cites = " ".join(f"[{i}]" for i, _ in enumerate(pages, start=1)) if pages else ""
+    out.append(f"**Citations** — {cites}".rstrip())
+    return "\n".join(out).strip()
+
+def format_for_ui(raw_structured: str, used_chunks: List[str]) -> str:
+    """
+    Parse the model's sections and rebuild clean Markdown with proper line breaks and numbering.
+    Also prevents the extra 'Citations [1] For Task …' block from ever appearing.
+    """
+    if not raw_structured or raw_structured.strip().lower().startswith("not found"):
         return "Not found in the document"
-    pdf_context = "\n\n".join(context_chunks)
 
+    # Remove any trailing auto-added citation block that sometimes appears
+    raw_structured = re.sub(r"\n-{2,}\nCitations\s*\[[\s\S]+$", "", raw_structured, flags=re.IGNORECASE)
+
+    spans = _section_spans(raw_structured)
+    if not spans:
+        # If parsing failed, just return the original text (safe fallback)
+        return raw_structured.strip()
+
+    summary = _extract(raw_structured, spans, "summary")
+    kps_raw = _extract(raw_structured, spans, "kps")
+    details = _extract(raw_structured, spans, "details")
+    # We ignore the model's 'citations' content and compute pages from used_chunks
+
+    # Clean up 'Summary' extraneous guidance if model echoed instructions
+    summary = re.sub(r"^\s*-\s*", "", summary.strip())
+    summary = re.sub(r"^(?:2-3|2 to 3).+?sentences[.:]\s*", "", summary, flags=re.I)
+
+    # Key points -> numbered list on separate lines
+    keypoints = _listify_numbered(kps_raw)
+
+    # Details fallback if 'Not applicable'
+    if re.search(r"^\s*(N/?A|Not applicable)\s*\.?$", details or "", flags=re.I):
+        details = _fallback_details_from_chunks(used_chunks)
+
+    pages = _pages_from_chunks(used_chunks)
+    return _compose_markdown(summary, keypoints, details, pages)
+
+
+def generate_answer_from_context(query: str, context_chunks: List[str], collection_id: str) -> str:
+    if not context_chunks:
+        return "Not found in the document"
+    context = "\n\n".join(context_chunks)
     try:
         response = client.chat.completions.create(
             model="gpt-4o",
-            messages=build_messages(pdf_context, query, web_context=web_ctx),
+            messages=build_messages(context, query),
             temperature=0.2,
             top_p=1.0,
             max_tokens=700,
@@ -372,7 +410,7 @@ def generate_answer_from_context(query: str, context_chunks: List[str], collecti
             presence_penalty=0,
         )
         raw_structured = response.choices[0].message.content.strip()
-        return format_with_footnotes(raw_structured, context_chunks, collection_id, web_notes=web_notes)
+        return format_for_ui(raw_structured, context_chunks)
     except Exception as e:
         print("Chat error:", e)
         return "Not found in the document"
@@ -389,17 +427,6 @@ conversation_memory: Dict[str, List[Dict[str, str]]] = {}
 FOLLOW_UP_HINTS = ("what about", "then", "this", "that")
 
 
-def build_disambiguated_query(session_id: str, current_q: str) -> str:
-    history = conversation_memory.get(session_id, [])
-    if not history:
-        return current_q
-    q_lower = current_q.strip().lower()
-    if any(hint in q_lower for hint in FOLLOW_UP_HINTS) or len(current_q.split()) <= 4:
-        recent = "\n".join(h["q"] for h in history[-2:])
-        return f"Previous:\n{recent}\nCurrent:\n{current_q}"
-    return current_q
-
-
 # ---------- FastAPI ----------
 app = FastAPI()
 
@@ -408,7 +435,6 @@ class Query(BaseModel):
     question: str
     session_id: Optional[str] = None
     collection_id: Optional[str] = None
-    use_web: Optional[bool] = False  # NEW
 
 
 @app.get("/")
@@ -465,7 +491,7 @@ async def ingest(
     steps = []
     t_start = time.time()
 
-    # Step: receive & save PDF to disk (enables clickable citations)
+    # Step: receive & save
     t0 = time.time()
     pdf_bytes = await file.read()
     dest_path = os.path.join(UPLOAD_DIR, f"{collection_id}.pdf")
@@ -495,7 +521,7 @@ async def ingest(
     index_map[collection_id] = new_index
     chunks_map[collection_id] = new_chunks
 
-    # Build hybrid retriever
+    # Build retriever
     def dense(q: str, k: int):
         return search_similar_chunks(q, k=k, collection_id=collection_id)
 
@@ -531,19 +557,14 @@ def ask_rag(data: Query, x_api_key: Optional[str] = Header(default=None)):
     cid = data.collection_id or active_collection
     hr = retriever_map.get(cid)
     if hr is None:
-        # If no index but web is enabled, fall back to web-only
-        if data.use_web:
-            answer = generate_answer_from_context(data.question, [], cid, use_web=True)
-            return {"question": data.question, "answer": answer, "top_chunks": []}
         return {"question": data.question, "answer": "Not found in the document — no index loaded.", "top_chunks": []}
 
-    # Confidence gate
     dense_chunks, dense_sims = search_similar_chunks(data.question, k=5, collection_id=cid)
-    if (not dense_sims or max(dense_sims) < settings.CONF_MIN) and not data.use_web:
+    if not dense_sims or max(dense_sims) < settings.CONF_MIN:
         return {"question": data.question, "answer": "Not found in the document. Try specifying a section or keyword.", "top_chunks": []}
 
     top_chunks, meta = hr.search(data.question, k_prompt=settings.K_PROMPT)
-    answer = generate_answer_from_context(data.question, top_chunks, cid, use_web=bool(data.use_web))
+    answer = generate_answer_from_context(data.question, top_chunks, cid)
     return {"question": data.question, "answer": answer, "top_chunks": top_chunks, "meta": meta}
 
 
@@ -553,7 +574,7 @@ def evaluate_rag(data: Query, x_api_key: Optional[str] = Header(default=None)):
     cid = data.collection_id or active_collection
     dense_chunks, dense_sims = search_similar_chunks(data.question, k=settings.K_FAISS, collection_id=cid)
     avg = float(np.mean(dense_sims)) if dense_sims else 0.0
-    answer = generate_answer_from_context(data.question, dense_chunks[: settings.K_PROMPT], cid, use_web=bool(data.use_web))
+    answer = generate_answer_from_context(data.question, dense_chunks[: settings.K_PROMPT], cid)
     return {
         "question": data.question,
         "answer": answer,
@@ -567,38 +588,16 @@ def chat_rag(data: Query, x_api_key: Optional[str] = Header(default=None)):
     require_api_key(x_api_key)
     session = data.session_id or "default"
     cid = data.collection_id or active_collection
+
     history = conversation_memory.get(session, [])
 
-    q_lower = data.question.lower().strip()
-    if "previous question" in q_lower:
-        if history:
-            prev_q = history[-1]["q"]
-            answer = f"Your previous question was: \"{prev_q}\""
-        else:
-            answer = "You haven't asked any previous questions yet."
-        history.append({"q": data.question, "a": answer})
-        conversation_memory[session] = history[-10:]
-        return {"question": data.question, "answer": answer, "top_chunks": [], "history": conversation_memory[session]}
-
-    if "previous answer" in q_lower:
-        if history:
-            prev_a = history[-1]["a"]
-            answer = f"My previous answer was: \"{prev_a}\""
-        else:
-            answer = "I haven't given any answers yet."
-        history.append({"q": data.question, "a": answer})
-        conversation_memory[session] = history[-10:]
-        return {"question": data.question, "answer": answer, "top_chunks": [], "history": conversation_memory[session]}
-
-    # Confidence gate
     dense_chunks, dense_sims = search_similar_chunks(data.question, k=5, collection_id=cid)
-    if (not dense_sims or max(dense_sims) < settings.CONF_MIN) and not data.use_web:
+    if not dense_sims or max(dense_sims) < settings.CONF_MIN:
         answer = "Not found in the document. Try specifying a section or keyword."
         history.append({"q": data.question, "a": answer})
         conversation_memory[session] = history[-10:]
         return {"question": data.question, "answer": answer, "top_chunks": [], "history": conversation_memory[session]}
 
-    # Hybrid retrieval
     hr = retriever_map.get(cid)
     if hr is None:
         def dense(q: str, k: int):
@@ -607,25 +606,8 @@ def chat_rag(data: Query, x_api_key: Optional[str] = Header(default=None)):
         retriever_map[cid] = hr
 
     top_chunks, meta = hr.search(data.question, k_prompt=settings.K_PROMPT)
-    answer = generate_answer_from_context(data.question, top_chunks, cid, use_web=bool(data.use_web))
+    answer = generate_answer_from_context(data.question, top_chunks, cid)
 
-    # Snippet highlights (insert before citations if present)
-    snips = []
-    for c in top_chunks[:3]:
-        p = extract_page(c)
-        clean = re.sub(r"^\[Page\s+\d+\]\s*", "", c)[:180].strip()
-        if clean:
-            snips.append(f"- {clean} (Page {p})" if p else f"- {clean}")
-
-    if snips and answer != "Not found in the document":
-        marker = "\n\n---\n**Citations**"
-        if marker in answer:
-            head, tail = answer.split(marker, 1)
-            answer = head + "\n\n**Details/Examples (from context):**\n" + "\n".join(snips) + marker + tail
-        else:
-            answer = f"{answer}\n\n**Details/Examples (from context):**\n" + "\n".join(snips)
-
-    # Memory & logs
     history.append({"q": data.question, "a": answer})
     conversation_memory[session] = history[-10:]
 
@@ -635,7 +617,6 @@ def chat_rag(data: Query, x_api_key: Optional[str] = Header(default=None)):
         "q": data.question,
         "pages": meta.get("top_pages") if isinstance(meta, dict) else None,
         "fused": meta.get("fused_count") if isinstance(meta, dict) else None,
-        "use_web": bool(data.use_web),
     }).decode()
     print(log)
 
