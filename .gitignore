@@ -165,14 +165,18 @@ index/
 *.idx
 *.faiss
 
-# Large data files (uncomment specific extensions as needed)
-# *.pdf
-# *.docx
-# *.doc
+# Large data files
+*.pdf
+*.docx
+*.doc
 # *.txt
 # *.csv
 # *.json
 # *.jsonl
+
+# Data and uploads directories
+data/
+uploads/
 
 # API keys and secrets
 .env
